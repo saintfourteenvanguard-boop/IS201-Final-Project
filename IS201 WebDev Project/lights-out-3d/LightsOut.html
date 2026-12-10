@@ -1,0 +1,874 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lights Out</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  /* The game draws at 128x96 and is scaled up with hard pixel edges. */
+  canvas {
+    width: min(96vw, 128vh);
+    height: min(72vw, 96vh);
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+  }
+  .top-nav {
+    position: fixed;
+    top: 8px;
+    left: 0;
+    right: 0;
+    z-index: 100;
+    text-align: center;
+    font-size: 14px;
+  }
+  .top-nav a {
+    color: bisque;
+    text-decoration: none;
+    margin: 0 8px;
+  }
+  .top-nav a:hover {
+    text-decoration: underline;
+  }
+  .top-nav span {
+    color: bisque;
+  }
+</style>
+</head>
+<body>
+   <div class="top-nav">
+      <a href="/index.html">Resume</a>
+      <span>|</span>
+      <a href="/scratchpage.html">Scratch Page</a>
+   </div>
+<canvas id="screen" width="128" height="96"></canvas>
+<!-- All tuning values (speeds, map generation, hints...) live in config.js. -->
+<script src="config.js"></script>
+<script>
+// ===============================================================================
+// Lights Out: a 1-bit first-person horror game.
+//
+// You wake in a dark maze with a dimming flashlight. Something is in there with
+// you. Find the exit door before it reaches you.
+//
+// How the file is laid out:
+//   Map         random maze generation, regenerated every run
+//   Framebuffer the 128x96 black-and-white screen and dithering
+//   Art         wall/door textures, the thing's sprite, the pixel font
+//   Sound       everything you hear, synthesized in code (no audio files)
+//   Game state  reset, lighting, camera, visibility
+//   Movement    the thing's pathfinding and collision for both of you
+//   Input / Update / Draw / Loop
+//
+// Coordinates: x grows to the right, y grows downward (south). Angles are in
+// radians, 0 = facing +x (east), increasing clockwise on the map.
+// =============================================================================
+
+// ---------- Map (N x N, '#' wall, '.' floor, 'D' exit door) ----------
+const N = CONFIG.mapSize;
+let MAP;  // MAP[y][x], rebuilt by generateMap() at the start of every run
+
+// Anything off the map counts as wall, so rays and movement never leave it.
+const cell = (x, y) => (MAP[y] && MAP[y][x]) || '#';
+const open = (x, y) => cell(Math.floor(x), Math.floor(y)) === '.';
+const rnd = n => Math.floor(Math.random() * n);  // whole number in 0..n-1
+
+// Breadth-first flood fill over floor tiles. Returns how many steps it takes
+// to walk from (sx, sy) to every tile, indexed y * N + x; -1 means unreachable.
+function floodFrom(g, sx, sy) {
+  const dist = new Int16Array(N * N).fill(-1);
+  const queue = [sy * N + sx];
+  dist[queue[0]] = 0;
+  for (let h = 0; h < queue.length; h++) {
+    const k = queue[h], x = k % N, y = (k - x) / N;
+    for (const [nx, ny] of [[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]]) {
+      const nk = ny * N + nx;
+      if (g[ny][nx] !== '.' || dist[nk] >= 0) continue;
+      dist[nk] = dist[k] + 1;
+      queue.push(nk);
+    }
+  }
+  return dist;
+}
+
+// Builds a random map: start in the bottom-left corner, the exit far away (on
+// the outer wall or an inner one), the thing somewhere in between.
+//
+// Every map is solvable: pockets the flood fill can't reach are filled with
+// wall, and the exit is only placed facing floor the flood fill did reach.
+// Corridors are at least one tile wide and the player is 0.4 tiles wide, so
+// "connected on the grid" always means "walkable in the game".
+//
+// Maps that come out too cramped, or with nowhere valid for the exit or the
+// thing, are thrown away and rebuilt. This takes a few milliseconds.
+//
+// Returns { map, start, thing, exit }; exit is the point just in front of the
+// door that the draft sound comes from.
+function generateMap() {
+  const sx = 1, sy = N - 2;  // the start tile, bottom-left inside the outer wall
+  for (;;) {
+    const g = Array.from({ length: N }, (_, y) => Array.from({ length: N }, (_, x) =>
+      x === 0 || y === 0 || x === N - 1 || y === N - 1 ? '#' : '.'));
+    // Places a wall tile, but never on the outer wall (it's already solid).
+    const wall = (x, y) => { if (x > 0 && y > 0 && x < N - 1 && y < N - 1) g[y][x] = '#'; };
+
+    // Straight wall segments, some of them doubled up, plus scattered 2x2 pillars.
+    for (let i = 0; i < CONFIG.wallRuns; i++) {
+      const x0 = 1 + rnd(N - 2), y0 = 1 + rnd(N - 2);
+      const len = CONFIG.wallRunMin + rnd(CONFIG.wallRunMax - CONFIG.wallRunMin + 1);
+      const thick = Math.random() < CONFIG.thickWallChance ? 2 : 1, horiz = Math.random() < 0.5;
+      for (let a = 0; a < len; a++) for (let b = 0; b < thick; b++)
+        horiz ? wall(x0 + a, y0 + b) : wall(x0 + b, y0 + a);
+    }
+    for (let i = 0; i < CONFIG.pillars; i++) {
+      const x0 = 1 + rnd(N - 3), y0 = 1 + rnd(N - 3);
+      wall(x0, y0); wall(x0 + 1, y0); wall(x0, y0 + 1); wall(x0 + 1, y0 + 1);
+    }
+    // Keep a 3x3 patch clear around the start so you never begin boxed in.
+    for (let y = sy - 2; y <= sy; y++) for (let x = sx; x <= sx + 2; x++) g[y][x] = '.';
+
+    const dist = floodFrom(g, sx, sy);
+
+    // The exit: a double door set into two side-by-side wall tiles whose
+    // front you can walk up to, at least doorMinSteps from the start.
+    const doors = { border: [], inner: [] };
+    const inside = (x, y) => x >= 0 && y >= 0 && x < N && y < N;
+    // Inner walls can be reached from behind too, so every side must be far away.
+    const far = (x, y) => [[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]]
+      .every(([nx, ny]) => !inside(nx, ny) || dist[ny * N + nx] < 0 || dist[ny * N + nx] >= CONFIG.doorMinSteps);
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+      for (const [ax, ay] of [[1, 0], [0, 1]]) {      // the door runs along this axis...
+        const x2 = x + ax, y2 = y + ay;
+        if (!inside(x2, y2) || g[y][x] !== '#' || g[y2][x2] !== '#' || !far(x, y) || !far(x2, y2)) continue;
+        for (const s of [1, -1]) {                     // ...and faces this way
+          const fx = ay * s, fy = ax * s;
+          if (!inside(x + fx, y + fy) || !inside(x2 + fx, y2 + fy)) continue;
+          if (Math.min(dist[(y + fy) * N + x + fx], dist[(y2 + fy) * N + x2 + fx]) < CONFIG.doorMinSteps) continue;
+          const onBorder = x === 0 || y === 0 || x2 === N - 1 || y2 === N - 1;
+          (onBorder ? doors.border : doors.inner).push([x, y, x2, y2, fx, fy]);
+        }
+      }
+    }
+    const useBorder = doors.border.length && (Math.random() < CONFIG.borderDoorChance || !doors.inner.length);
+    const pool = useBorder ? doors.border : doors.inner;
+    if (!pool.length) continue;
+    const [dx1, dy1, dx2, dy2, fx, fy] = pool[rnd(pool.length)];
+    g[dy1][dx1] = g[dy2][dx2] = 'D';
+    // The middle of the door, nudged out into the floor tile in front of it.
+    const exit = { x: (dx1 + dx2) / 2 + 0.5 + fx * 0.6, y: (dy1 + dy2) / 2 + 0.5 + fy * 0.6 };
+
+    // Fill in unreachable pockets, and count the floor that's left.
+    let openCount = 0;
+    for (let y = 1; y < N - 1; y++) for (let x = 1; x < N - 1; x++) {
+      if (g[y][x] !== '.') continue;
+      if (dist[y * N + x] < 0) g[y][x] = '#';
+      else openCount++;
+    }
+    if (openCount < N * N * CONFIG.minOpenFraction) continue;
+
+    const spawns = [];
+    for (let k = 0; k < N * N; k++)
+      if (dist[k] >= CONFIG.spawnMinSteps && dist[k] <= CONFIG.spawnMaxSteps) spawns.push(k);
+    if (!spawns.length) continue;
+    const k = spawns[rnd(spawns.length)];
+    return {
+      map: g,
+      start: { x: sx + 0.5, y: sy + 0.5 },
+      thing: { x: k % N + 0.5, y: Math.floor(k / N) + 0.5 },
+      exit,
+    };
+  }
+}
+
+// ---------- 1-bit framebuffer ----------
+// W x H screen pixels; FOV sets how wide the camera sees (0.66 is about 66 degrees).
+const W = 128, H = 96, FOV = 0.66;
+const canvas = document.getElementById('screen');
+const ctx = canvas.getContext('2d');
+const image = ctx.createImageData(W, H);
+const fb = new Uint8Array(W * H);    // one byte per pixel: 1 = white, 0 = black
+const zbuf = new Float32Array(W);    // distance to the wall in each screen column, for sprite hiding
+
+// Ordered (Bayer 4x4) dithering: a brightness from 0 to 1 becomes a pattern of
+// on/off pixels, which is how a 1-bit screen shows shades of grey.
+const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5].map(v => (v + 0.5) / 16);
+const dither = (b, x, y) => b > BAYER[(y & 3) * 4 + (x & 3)];
+
+// Copies the 1-bit framebuffer onto the canvas.
+function present() {
+  const d = image.data;
+  for (let i = 0; i < fb.length; i++) {
+    const v = fb[i] ? 255 : 0;
+    d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = v;
+    d[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(image, 0, 0);
+}
+
+// ---------- Textures ----------
+// Each takes (u, v) from 0 to 1 across one wall face (u left-right, v top-bottom)
+// and returns 1 where the surface catches light, 0 for dark lines and gaps.
+
+// Four courses of offset bricks.
+function brick(u, v) {
+  const rowF = v * 4, row = Math.floor(rowF);
+  if (rowF - row < 0.1) return 0;                      // mortar between courses
+  const uu = (u * 2 + (row % 2) * 0.5) % 1;            // every other course shifted half a brick
+  return uu < 0.06 ? 0 : 1;                            // mortar between bricks
+}
+
+// A dark door panel with a lit frame, two vertical seams and a handle.
+function door(u, v) {
+  if (u < 0.1 || u > 0.9 || v < 0.08) return 1;                            // frame
+  if (Math.abs(u - 0.75) < 0.05 && Math.abs(v - 0.55) < 0.04) return 1;   // handle
+  if ((u > 0.2 && u < 0.24) || (u > 0.66 && u < 0.7)) return v > 0.15 && v < 0.9 ? 1 : 0;  // seams
+  return 0;
+}
+
+// ---------- The thing's sprite (X = white outline, o = solid black, . = see-through) ----------
+// 10 wide by 16 tall; the outline only shows where your flashlight reaches it.
+const THING = [
+  '...XXXX...',
+  '..XooooX..',
+  '.ooXooXoo.',
+  '.XooooooX.',
+  '..XooooX..',
+  '.XXooooXX.',
+  'XooooooooX',
+  'XooooooooX',
+  'XoXooooXoX',
+  'XoXooooXoX',
+  'XoXooooXoX',
+  '.XXooooXX.',
+  '..XooooX..',
+  '..XoXXoX..',
+  '..XoXXoX..',
+  '..XX..XX..',
+];
+
+// ---------- 3x5 pixel font (only the letters the game uses) ----------
+const FONT = {
+  A: ['.X.', 'X.X', 'XXX', 'X.X', 'X.X'], D: ['XX.', 'X.X', 'X.X', 'X.X', 'XX.'],
+  E: ['XXX', 'X..', 'XX.', 'X..', 'XXX'], G: ['.XX', 'X..', 'X.X', 'X.X', '.XX'],
+  H: ['X.X', 'X.X', 'XXX', 'X.X', 'X.X'], I: ['XXX', '.X.', '.X.', '.X.', 'XXX'],
+  K: ['X.X', 'X.X', 'XX.', 'X.X', 'X.X'], L: ['X..', 'X..', 'X..', 'X..', 'XXX'],
+  M: ['X.X', 'XXX', 'XXX', 'X.X', 'X.X'], V: ['X.X', 'X.X', 'X.X', 'X.X', '.X.'],
+  N: ['XX.', 'X.X', 'X.X', 'X.X', 'X.X'], O: ['.X.', 'X.X', 'X.X', 'X.X', '.X.'],
+  P: ['XX.', 'X.X', 'XX.', 'X..', 'X..'], R: ['XX.', 'X.X', 'XX.', 'X.X', 'X.X'],
+  S: ['.XX', 'X..', '.X.', '..X', 'XX.'], T: ['XXX', '.X.', '.X.', '.X.', '.X.'],
+  U: ['X.X', 'X.X', 'X.X', 'X.X', 'XXX'], W: ['X.X', 'X.X', 'X.X', 'XXX', 'X.X'],
+  Y: ['X.X', 'X.X', '.X.', '.X.', '.X.'], '.': ['...', '...', '...', '...', '.X.'],
+};
+
+// Draws text centered horizontally with its top at row y, each font pixel
+// blown up to scale x scale screen pixels. Unknown characters become gaps.
+function drawCentered(str, y, scale = 1) {
+  const x0 = Math.floor((W - (str.length * 4 - 1) * scale) / 2);  // 3 px glyph + 1 px gap
+  for (let i = 0; i < str.length; i++) {
+    const g = FONT[str[i]];
+    if (!g) continue;
+    for (let r = 0; r < 5; r++) for (let c = 0; c < 3; c++) if (g[r][c] === 'X')
+      for (let sy = 0; sy < scale; sy++) for (let sx = 0; sx < scale; sx++)
+        fb[(y + r * scale + sy) * W + x0 + (i * 4 + c) * scale + sx] = 1;
+  }
+}
+
+// ---------- Sound ----------
+// Everything is synthesized with the Web Audio API from oscillators and one
+// shared buffer of white noise; there are no audio files. Browsers only allow
+// sound after the player interacts, so audio starts on the first key press and
+// every sound function quietly does nothing until then.
+//
+// Signal path: each sound -> its own filters/panner -> master gain -> compressor
+// -> speakers. The compressor keeps the jumpscare loud without clipping.
+let audio = null;  // { ctx, master, noise, draft } once started
+
+function initAudio() {
+  if (audio) { if (audio.ctx.state === 'suspended') audio.ctx.resume(); return; }
+  const ac = new (window.AudioContext || window.webkitAudioContext)();
+  const comp = ac.createDynamicsCompressor();
+  const master = ac.createGain();
+  master.gain.value = 0.9;
+  master.connect(comp);
+  comp.connect(ac.destination);
+  // Two seconds of white noise, looped and filtered into wind, grit and static.
+  const noise = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
+  const d = noise.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  audio = { ctx: ac, master, noise, draft: null };
+}
+
+// A fresh, looping player for the shared noise buffer. Like every Web Audio
+// source it must be start()ed before it is stop()ped, and can only play once.
+function noiseSource() {
+  const s = audio.ctx.createBufferSource();
+  s.buffer = audio.noise;
+  s.loop = true;
+  return s;
+}
+
+function filter(type, freq, q = 1) {
+  const f = audio.ctx.createBiquadFilter();
+  f.type = type;
+  f.frequency.value = freq;
+  f.Q.value = q;
+  return f;
+}
+
+// Stereo position (-1 full left .. 1 full right) for a sound at (x, y),
+// relative to where the player is facing. Kept short of the extremes (0.8)
+// so nothing is ever only in one ear.
+function panToward(x, y) {
+  const p = state.player;
+  return Math.sin(Math.atan2(y - p.y, x - p.x) - p.ang) * 0.8;
+}
+
+// One footstep of a limping gait: a heavy thud, then the other foot dragged
+// behind it. `drag` picks which foot; `slow` (while you're watching it) makes
+// the drag longer. Louder when close, placed left/right by where it is, and
+// muffled when a wall is in the way.
+function footstep(drag, slow) {
+  if (!audio) return;
+  const p = state.player, t = state.thing;
+  const vol = Math.pow(Math.max(0, 1 - Math.hypot(t.x - p.x, t.y - p.y) / CONFIG.hearingRange), 1.5);
+  if (vol <= 0.01) return;
+  const ac = audio.ctx, now = ac.currentTime;
+
+  const pan = ac.createStereoPanner();
+  pan.pan.value = panToward(t.x, t.y);
+  // Walls swallow the high end: an open line of sight sounds crisp, otherwise dull.
+  const muffle = filter('lowpass', lineOfSight(p, t) ? 2400 : 500);
+  muffle.connect(pan);
+  pan.connect(audio.master);
+
+  // The thud: a low sine whose pitch drops fast, like weight landing on a floor.
+  // The dragged foot lands lighter and slightly higher.
+  const thud = ac.createOscillator(), thudGain = ac.createGain();
+  thud.frequency.setValueAtTime(drag ? 95 : 70, now);
+  thud.frequency.exponentialRampToValueAtTime(35, now + 0.15);
+  thudGain.gain.setValueAtTime(vol * (drag ? 0.5 : 0.9), now);
+  thudGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.2);
+  thud.connect(thudGain).connect(muffle);
+  thud.start(now);
+  thud.stop(now + 0.25);
+
+  // The grit: band-passed noise. A planted foot is a short crunch; a dragged
+  // foot is a scrape that swells and rises in pitch as it slides.
+  const grit = noiseSource(), band = filter('bandpass', drag ? 700 : 400, 1.2), gritGain = ac.createGain();
+  let gritEnd;
+  if (drag) {
+    const len = slow ? 0.9 : 0.5;
+    band.frequency.setValueAtTime(700, now);
+    band.frequency.linearRampToValueAtTime(1100, now + len);
+    gritGain.gain.setValueAtTime(0, now);
+    gritGain.gain.linearRampToValueAtTime(vol * 0.35, now + len * 0.3);
+    gritGain.gain.linearRampToValueAtTime(0, now + len);
+    gritEnd = now + len + 0.05;
+  } else {
+    gritGain.gain.setValueAtTime(vol * 0.4, now);
+    gritGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.08);
+    gritEnd = now + 0.12;
+  }
+  grit.connect(band).connect(gritGain).connect(muffle);
+  grit.start(now, Math.random() * 1.5);  // random offset so no two steps sound identical
+  grit.stop(gritEnd);
+}
+
+// Seconds until the next draft: draftEvery, randomly up to draftJitter shorter or longer.
+const draftGap = () => CONFIG.draftEvery * (1 + (Math.random() * 2 - 1) * CONFIG.draftJitter);
+
+// A gust of wind from the exit: hollow moaning air that swells and dies away
+// over draftLength seconds. Its volume, direction and muffling are kept up to
+// date by steerDraft() every frame, so turning your head moves the sound.
+function draft() {
+  if (!audio) return;
+  const ac = audio.ctx, now = ac.currentTime, len = CONFIG.draftLength, end = now + len;
+
+  // Chain: sources -> swell (the gust's shape) -> level (distance) -> muffle (walls) -> pan.
+  const swell = ac.createGain(), level = ac.createGain(), muffle = filter('lowpass', 2000);
+  const pan = ac.createStereoPanner();
+  swell.gain.setValueAtTime(0, now);
+  swell.gain.linearRampToValueAtTime(1, now + len * 0.35);
+  swell.gain.setValueAtTime(1, now + len * 0.5);
+  swell.gain.linearRampToValueAtTime(0, end);
+  swell.connect(level).connect(muffle).connect(pan).connect(audio.master);
+
+  // The moan: noise through a narrow band whose pitch rises and falls,
+  // like air forced through a gap under a door.
+  const moan = noiseSource(), moanBand = filter('bandpass', 350, 6), moanGain = ac.createGain();
+  moanBand.frequency.setValueAtTime(350, now);
+  moanBand.frequency.linearRampToValueAtTime(650, now + len * 0.45);
+  moanBand.frequency.linearRampToValueAtTime(420, end);
+  moanGain.gain.value = 0.35;
+  moan.connect(moanBand).connect(moanGain).connect(swell);
+
+  // The body: low rumbling air underneath.
+  const body = noiseSource(), bodyGain = ac.createGain();
+  bodyGain.gain.value = 0.3;
+  body.connect(filter('lowpass', 400)).connect(bodyGain).connect(swell);
+
+  for (const s of [moan, body]) { s.start(now, Math.random() * 1.5); s.stop(end + 0.05); }
+  audio.draft = { level, muffle, pan, end };
+  steerDraft();
+}
+
+// Points the playing draft at the exit from wherever the player now stands.
+// Louder when closer (but never silent), crisp with a clear line of sight,
+// and duller when the exit is behind you, which helps tell front from back.
+function steerDraft() {
+  const d = audio && audio.draft;
+  if (!d || audio.ctx.currentTime > d.end) return;
+  const p = state.player, e = state.exit;
+  const dist = Math.hypot(e.x - p.x, e.y - p.y);
+  const behind = Math.cos(Math.atan2(e.y - p.y, e.x - p.x) - p.ang) < 0;
+  d.level.gain.value = 0.25 + 0.75 * Math.max(0, 1 - dist / CONFIG.draftRange);
+  d.pan.pan.value = panToward(e.x, e.y);
+  d.muffle.frequency.value = (lineOfSight(p, e) ? 2000 : 450) * (behind ? 0.6 : 1);
+}
+
+// A pitch that lurches around unpredictably: n values between lo and hi that
+// drift, with an occasional sudden jump. Used as a setValueCurveAtTime curve.
+function wander(n, lo, hi) {
+  const a = new Float32Array(n);
+  let v = (lo + hi) / 2;
+  for (let i = 0; i < n; i++) {
+    v += (Math.random() - 0.5) * (hi - lo) * 0.25;             // drift
+    if (Math.random() < 0.1) v = lo + Math.random() * (hi - lo);  // jump
+    a[i] = v = Math.min(hi, Math.max(lo, v));
+  }
+  return a;
+}
+
+// The jumpscare sound: an impact, then metal chair legs dragged across
+// concrete for scareTime seconds, then a wash of static that fades out over
+// staticTime seconds. Timed to match drawScare().
+function screech() {
+  if (!audio) return;
+  const ac = audio.ctx, now = ac.currentTime, dur = CONFIG.scareTime, end = now + dur;
+
+  // Overall envelope: slams in, holds, cuts off just as the static takes over.
+  const out = ac.createGain();
+  out.gain.setValueAtTime(0, now);
+  out.gain.linearRampToValueAtTime(1, now + 0.02);
+  out.gain.setValueAtTime(1, end - 0.15);
+  out.gain.linearRampToValueAtTime(0, end);
+  out.connect(audio.master);
+
+  // Stick-slip: a dragged chair leg grabs the floor and lets go a few dozen
+  // times a second. A square wave (28-55 Hz, wandering) switches the volume
+  // between 0 and 1 to make that juddering chatter.
+  const chatter = ac.createGain(), lfo = ac.createOscillator(), depth = ac.createGain();
+  chatter.gain.value = 0.5;
+  depth.gain.value = 0.5;
+  lfo.type = 'square';
+  lfo.frequency.setValueCurveAtTime(wander(24, 28, 55), now, dur);
+  lfo.connect(depth).connect(chatter.gain);
+  chatter.connect(out);
+
+  // The metal: three tones at 1x, 2.76x and 5.4x a wandering base pitch.
+  // Those ratios are how a struck metal bar rings (not the even 1x, 2x, 3x of
+  // an instrument), which is what makes it sound like metal and not music.
+  const pitch = wander(48, 650, 1250);
+  const sources = [lfo];
+  for (const [mult, type, level] of [[1, 'sawtooth', 0.25], [2.76, 'square', 0.08], [5.4, 'sawtooth', 0.05]]) {
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = type;
+    o.frequency.setValueCurveAtTime(pitch.map(f => f * mult), now, dur);
+    g.gain.value = level;
+    o.connect(g).connect(chatter);
+    sources.push(o);
+  }
+  // The concrete: a hiss of high grit (around 2.8 kHz) and a low rumble (under 250 Hz).
+  for (const [f, level] of [[filter('bandpass', 2800, 0.8), 0.35], [filter('lowpass', 250), 0.5]]) {
+    const n = noiseSource(), g = ac.createGain();
+    g.gain.value = level;
+    n.connect(f).connect(g).connect(chatter);
+    sources.push(n);
+  }
+  for (const s of sources) { s.start(now); s.stop(end + 0.05); }
+
+  // The impact as it lands on you: a deep sine that drops in pitch.
+  const hit = ac.createOscillator(), hitGain = ac.createGain();
+  hit.frequency.setValueAtTime(90, now);
+  hit.frequency.exponentialRampToValueAtTime(30, now + 0.5);
+  hitGain.gain.setValueAtTime(1, now);
+  hitGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.6);
+  hit.connect(hitGain).connect(audio.master);
+  hit.start(now);
+  hit.stop(now + 0.65);
+
+  // The static: high-passed noise that swells in as the screech cuts out, then fades.
+  const hiss = noiseSource(), hissGain = ac.createGain();
+  hissGain.gain.setValueAtTime(0, now);
+  hissGain.gain.setValueAtTime(0, end - 0.1);
+  hissGain.gain.linearRampToValueAtTime(0.45, end);
+  hissGain.gain.linearRampToValueAtTime(0, end + CONFIG.staticTime);
+  hiss.connect(filter('highpass', 1200)).connect(hissGain).connect(audio.master);
+  hiss.start(now);
+  hiss.stop(end + CONFIG.staticTime + 0.1);
+}
+
+// ---------- Game state ----------
+let state;
+
+// Starts a new run on a freshly generated map.
+function reset() {
+  const level = generateMap();
+  MAP = level.map;
+  state = {
+    mode: 'title',        // title -> play -> scare (caught) -> lose; escaping restarts at title
+    time: 0,              // seconds in the current mode (reset to 0 when play starts)
+    player: { ...level.start, ang: -Math.PI / 2 },  // facing north
+    thing: { ...level.thing, stride: 0, foot: 0 },  // stride: distance since its last footstep
+    exit: level.exit,
+    nextDraft: CONFIG.draftFirst,  // later gusts are spaced by draftGap()
+    range: CONFIG.lightRange,
+    flashUsed: false,
+    loseTime: 0,          // state.time when caught (and again when the lose screen shows)
+    invertFrames: 0,      // frames left to draw in negative, for flashes
+  };
+}
+
+// How brightly the flashlight lights a point `dist` tiles away in screen
+// column x: fades with distance, and toward the edges of the screen like a beam.
+function light(dist, x) {
+  const r = Math.max(0, 1 - dist / state.range);
+  const off = (x - W / 2) / (W / 2);
+  const beam = Math.max(0, 1 - off * off * 0.7);
+  return Math.min(1, r * beam * 1.15);
+}
+
+// The camera: the direction you face, plus the "plane" vector pointing to the
+// right edge of the view. Standard raycaster setup.
+function camera() {
+  const p = state.player;
+  const dirX = Math.cos(p.ang), dirY = Math.sin(p.ang);
+  return { dirX, dirY, planeX: -dirY * FOV, planeY: dirX * FOV };
+}
+
+// Where the thing lands on screen: depth (ty, in tiles), horizontal center
+// (sx, in pixels), and sprite width/height (sw, sh, in pixels).
+function project(t) {
+  const p = state.player, c = camera();
+  const dx = t.x - p.x, dy = t.y - p.y;
+  const inv = 1 / (c.planeX * c.dirY - c.dirX * c.planeY);
+  const tx = inv * (c.dirY * dx - c.dirX * dy);
+  const ty = inv * (-c.planeY * dx + c.planeX * dy);
+  const sh = (H / ty) * 0.85;
+  return { ty, sx: (W / 2) * (1 + tx / ty), sw: sh * 10 / 16, sh };
+}
+
+// True if a straight line from a to b crosses no walls (sampled 8 times per tile).
+function lineOfSight(a, b) {
+  const steps = Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) * 8);
+  for (let i = 1; i < steps; i++) {
+    const k = i / steps;
+    if (!open(a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k)) return false;
+  }
+  return true;
+}
+
+// Seen = on screen, inside the lit part of the beam, and no wall in between.
+// This matches exactly what the renderer draws as a visible outline.
+function thingIsSeen() {
+  const pr = project(state.thing);
+  if (pr.ty <= 0.1) return false;
+  const left = pr.sx - pr.sw / 2, right = pr.sx + pr.sw / 2;
+  if (right < 0 || left >= W) return false;
+  const col = Math.min(W - 1, Math.max(0, Math.round(pr.sx)));
+  return light(pr.ty, col) > 0.12 && lineOfSight(state.player, state.thing);
+}
+
+// Unfinished feature (CONFIG.flashEnabled): reveal the room briefly, then
+// shrink the light by a third. For now it only records that it was used.
+function useFlash() {
+  if (state.flashUsed) return;
+  state.flashUsed = true;
+}
+
+// ---------- The thing's pathfinding: breadth-first search over floor tiles ----------
+// Returns the center of the next tile on the shortest walk from `from` to `to`,
+// or `to` itself once they share a tile.
+function nextStep(from, to) {
+  const fx = Math.floor(from.x), fy = Math.floor(from.y);
+  const gx = Math.floor(to.x), gy = Math.floor(to.y);
+  if (fx === gx && fy === gy) return { x: to.x, y: to.y };
+  const key = (x, y) => y * N + x;
+  const prev = new Map([[key(fx, fy), -1]]);  // tile -> the tile we reached it from
+  const queue = [[fx, fy]];
+  for (let h = 0; h < queue.length; h++) {
+    const [x, y] = queue[h];
+    if (x === gx && y === gy) break;
+    for (const [nx, ny] of [[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]]) {
+      if (cell(nx, ny) !== '.' || prev.has(key(nx, ny))) continue;
+      prev.set(key(nx, ny), key(x, y));
+      queue.push([nx, ny]);
+    }
+  }
+  let k = key(gx, gy);
+  if (!prev.has(k)) return { x: to.x, y: to.y };
+  // Walk back from the goal until we reach the tile right after the start.
+  while (prev.get(k) !== key(fx, fy) && prev.get(k) !== -1) k = prev.get(k);
+  return { x: (k % N) + 0.5, y: Math.floor(k / N) + 0.5 };
+}
+
+// ---------- Collision (shared by you and the thing) ----------
+const RADIUS = 0.2;  // body half-width in tiles
+
+// True if a body centered at (x, y) would overlap a wall at any corner.
+function blocked(x, y) {
+  return !open(x - RADIUS, y - RADIUS) || !open(x + RADIUS, y - RADIUS) ||
+         !open(x - RADIUS, y + RADIUS) || !open(x + RADIUS, y + RADIUS);
+}
+// True if a body at (x, y) is touching the exit door (with a little slack).
+function touchesDoor(x, y) {
+  const r = RADIUS + 0.05;
+  return [[x - r, y - r], [x + r, y - r], [x - r, y + r], [x + r, y + r]]
+    .some(([cx, cy]) => cell(Math.floor(cx), Math.floor(cy)) === 'D');
+}
+// Moves along each axis separately, so bumping a wall slides you along it.
+function move(ent, dx, dy) {
+  if (!blocked(ent.x + dx, ent.y)) ent.x += dx;
+  if (!blocked(ent.x, ent.y + dy)) ent.y += dy;
+}
+
+// ---------- Input ----------
+const keys = new Set();  // keys currently held, lower-case
+addEventListener('keydown', e => {
+  if (e.key.startsWith('Arrow') || e.key === ' ') e.preventDefault();  // don't scroll the page
+  initAudio();
+  keys.add(e.key.toLowerCase());
+  if (state.mode === 'lose' && state.time - state.loseTime > 1) reset();
+  if (e.key === ' ' && CONFIG.flashEnabled && state.mode === 'play') useFlash();
+});
+addEventListener('keyup', e => keys.delete(e.key.toLowerCase()));
+addEventListener('blur', () => keys.clear());  // don't keep walking after alt-tab
+const held = (...names) => names.some(n => keys.has(n));
+
+// ---------- Update: advance the game by dt seconds ----------
+function update(dt) {
+  state.time += dt;
+
+  if (state.mode === 'title') {
+    if (state.time >= CONFIG.titleTime) { state.mode = 'play'; state.time = 0; }
+    return;
+  }
+  if (state.mode === 'scare' && state.time - state.loseTime > CONFIG.scareTime + CONFIG.staticTime) {
+    state.mode = 'lose';
+    state.loseTime = state.time;
+  }
+  if (state.mode !== 'play') return;
+
+  const p = state.player;
+  // Arrows turn the camera; WASD walks and strafes relative to where you face.
+  if (held('arrowleft')) p.ang -= CONFIG.turnSpeed * dt;
+  if (held('arrowright')) p.ang += CONFIG.turnSpeed * dt;
+  let fwd = 0, strafe = 0;
+  if (held('w', 'arrowup')) fwd += 1;
+  if (held('s', 'arrowdown')) fwd -= 1;
+  if (held('d')) strafe += 1;
+  if (held('a')) strafe -= 1;
+  // Divide by the input length so walking diagonally isn't faster.
+  const step = CONFIG.moveSpeed * dt / (Math.hypot(fwd, strafe) || 1);
+  const cos = Math.cos(p.ang), sin = Math.sin(p.ang);
+  const dx = (cos * fwd - sin * strafe) * step, dy = (sin * fwd + cos * strafe) * step;
+  if (touchesDoor(p.x + dx, p.y + dy)) { reset(); return; }  // escaped: straight into a new run
+  move(p, dx, dy);
+
+  // The thing hunts at full speed in the dark, and keeps creeping while you watch it.
+  const t = state.thing, seen = thingIsSeen(), goal = nextStep(t, p);
+  const gx = goal.x - t.x, gy = goal.y - t.y, len = Math.hypot(gx, gy) || 1;
+  const s = Math.min(len, (seen ? CONFIG.creepSpeed : CONFIG.thingSpeed) * dt);
+  const ox = t.x, oy = t.y;
+  move(t, gx / len * s, gy / len * s);
+  // A footstep every 0.6 tiles walked, or every 0.3 tiles while creeping, so
+  // its slow steps under your light still come at an unsettling pace.
+  t.stride += Math.hypot(t.x - ox, t.y - oy);
+  if (t.stride >= (seen ? 0.3 : 0.6)) {
+    t.stride = 0;
+    t.foot ^= 1;
+    footstep(t.foot === 1, seen);
+  }
+
+  // The exit hint: a gust from the exit roughly every draftEvery seconds.
+  if (state.time >= state.nextDraft) {
+    state.nextDraft = state.time + draftGap();
+    draft();
+  }
+  steerDraft();
+
+  state.range = Math.max(CONFIG.minLightRange,
+    CONFIG.lightRange - 0.1 * Math.floor(state.time / CONFIG.shrinkEvery));
+
+  if (Math.hypot(p.x - t.x, p.y - t.y) < CONFIG.catchDistance) {
+    state.mode = 'scare';
+    state.loseTime = state.time;
+    state.invertFrames = 2;
+    screech();
+  }
+}
+
+// ---------- Draw ----------
+
+// The 3D view: floor, walls and the thing, by raycasting one ray per screen column.
+function drawWorld() {
+  const p = state.player, c = camera();
+
+  for (let x = 0; x < W; x++) {
+    const camX = 2 * x / W - 1;  // -1 at the left edge of the screen, 1 at the right
+    const rdx = c.dirX + c.planeX * camX, rdy = c.dirY + c.planeY * camX;
+
+    // Floor: a faint tile grid, only where the beam reaches.
+    for (let y = H / 2 + 1; y < H; y++) {
+      const rowDist = (H / 2) / (y - H / 2);
+      const fx = p.x + rowDist * rdx, fy = p.y + rowDist * rdy;
+      const b = light(rowDist, x);
+      const line = (fx - Math.floor(fx)) < 0.05 || (fy - Math.floor(fy)) < 0.05;
+      if (dither(line ? b * 0.9 : b * 0.12, x, y)) fb[y * W + x] = 1;
+    }
+
+    // Walls: step through the grid one tile edge at a time until a wall is hit (DDA).
+    let mx = Math.floor(p.x), my = Math.floor(p.y);
+    const ddx = Math.abs(1 / rdx), ddy = Math.abs(1 / rdy);
+    const stepX = rdx < 0 ? -1 : 1, stepY = rdy < 0 ? -1 : 1;
+    let sdx = rdx < 0 ? (p.x - mx) * ddx : (mx + 1 - p.x) * ddx;
+    let sdy = rdy < 0 ? (p.y - my) * ddy : (my + 1 - p.y) * ddy;
+    let side = 0, hit = '.';  // side: 0 = hit an east/west face, 1 = north/south
+    while (hit === '.') {
+      if (sdx < sdy) { sdx += ddx; mx += stepX; side = 0; }
+      else { sdy += ddy; my += stepY; side = 1; }
+      hit = cell(mx, my);
+    }
+    // Perpendicular distance (not straight-line) avoids a fisheye bulge.
+    const perp = side === 0 ? sdx - ddx : sdy - ddy;
+    zbuf[x] = perp;
+    let u = side === 0 ? p.y + perp * rdy : p.x + perp * rdx;
+    u -= Math.floor(u);
+    const lineH = H / perp, top = H / 2 - lineH / 2;
+    const b = light(perp, x) * (side ? 0.8 : 1);  // north/south faces a touch darker for depth
+    for (let y = Math.max(0, Math.floor(top)); y < Math.min(H, Math.ceil(top + lineH)); y++) {
+      const v = (y - top) / lineH;
+      const tex = hit === 'D' ? door(u, v) : brick(u, v);
+      fb[y * W + x] = tex && dither(b, x, y) ? 1 : 0;
+    }
+
+    // The exit hint you can see: light leaking from under the door, visible in
+    // the dark out to doorGlowRange and brighter as you get closer. At least
+    // one pixel row tall so it never vanishes at a distance. It's dithered
+    // along x only (all 16 Bayer thresholds across 16 columns): normal 2D
+    // dithering on a one-row line would only use one Bayer row, whose lowest
+    // threshold can be 0.34, so a dim distant glow would vanish entirely.
+    if (hit === 'D' && u > 0.1 && u < 0.9 && perp < CONFIG.doorGlowRange) {
+      const glow = 1 - (perp / CONFIG.doorGlowRange) ** 2;
+      const y0 = Math.floor(top + lineH * 0.93), y1 = Math.max(y0 + 1, Math.ceil(top + lineH * 0.97));
+      for (let y = Math.max(0, y0); y < Math.min(H, y1); y++) fb[y * W + x] = glow > BAYER[x & 15] ? 1 : 0;
+    }
+  }
+
+  // The thing, as a sprite that always faces you, hidden behind nearer walls.
+  const pr = project(state.thing);
+  if (pr.ty > 0.1) {
+    const floorY = H / 2 + (H / pr.ty) / 2, top = floorY - pr.sh, left = pr.sx - pr.sw / 2;
+    for (let x = Math.max(0, Math.floor(left)); x < Math.min(W, Math.ceil(left + pr.sw)); x++) {
+      if (pr.ty >= zbuf[x]) continue;
+      const col = Math.floor((x - left) / pr.sw * 10);
+      const lit = light(pr.ty, x) > 0.12;
+      for (let y = Math.max(0, Math.floor(top)); y < Math.min(H, Math.ceil(floorY)); y++) {
+        const ch = THING[Math.floor((y - top) / pr.sh * 16)]?.[col];
+        if (ch === 'o') fb[y * W + x] = 0;
+        if (ch === 'X') fb[y * W + x] = lit ? 1 : 0;
+      }
+    }
+  }
+}
+
+// Its face, lit by your flashlight from inches away. s = scale (1 is about
+// screen height), (cx, cy) = center in pixels. Drawn as an oval in "face
+// coordinates" (nx, ny), where the oval's edge is at distance 1, so the
+// features below stay in proportion at any scale.
+function drawFace(s, cx, cy) {
+  const rx = 34 * s, ry = 40 * s;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const nx = (x - cx) / rx, ny = (y - cy) / ry, d = nx * nx + ny * ny;
+    if (d >= 1) continue;
+    let on = dither(0.9 - d * 0.6, x, y);  // skin: brightest in the middle, falling off at the edges
+    // Eye sockets: black pits either side of center, each with a pinprick
+    // pupil set off-center by a different amount so they don't line up,
+    // and a dark streak running down from each one.
+    for (const [ex, px] of [[-0.38, 0.03], [0.38, -0.05]]) {
+      const ux = (nx - ex) / 0.2, uy = (ny + 0.22) / 0.26;
+      if (ux * ux + uy * uy < 1) on = Math.hypot(nx - ex - px, ny + 0.2) < 0.05;
+      else if (Math.abs(nx - ex) < 0.025 && ny > -0.05 && ny < 0.35) on = false;
+    }
+    // Mouth: a tall black oval in the lower face, ringed with jagged teeth.
+    // (mx, my) are mouth coordinates with the mouth's edge at distance 1.
+    const mx = nx / 0.34, my = (ny - 0.42) / 0.36;
+    if (mx * mx + my * my < 1) {
+      const edge = Math.sqrt(1 - mx * mx);  // how far the mouth extends up/down at this mx
+      // A sawtooth across the mouth: 4 teeth, each up to half the mouth's depth long.
+      const tooth = 0.5 * (1 - Math.abs(((mx * 4 + 8) % 1) - 0.5) * 2);
+      on = my + edge < tooth || edge - my < tooth * 0.8;  // top teeth, then slightly shorter bottom teeth
+    }
+    fb[y * W + x] = on ? 1 : 0;
+  }
+}
+
+// The jumpscare, t seconds after it caught you: the face lunges in over 0.08s
+// and keeps creeping closer, shaking and flickering in negative, for scareTime.
+// Then it dissolves into static that thins to black over staticTime.
+function drawScare(t) {
+  const lunge = Math.min(1, t / 0.08);
+  const s = 0.3 + 0.9 * lunge + 0.1 * Math.min(t, CONFIG.scareTime);
+  drawFace(s, W / 2 + (Math.random() - 0.5) * 6, H / 2 + 4 + (Math.random() - 0.5) * 6);  // up to 3 px of shake
+  if (t < CONFIG.scareTime) {
+    if (Math.random() < 0.08) state.invertFrames = 1;  // occasional single-frame negative flicker
+    return;
+  }
+  // k runs 0 -> 1 through the static: more pixels get replaced, and fewer of them are white.
+  const k = Math.min(1, (t - CONFIG.scareTime) / CONFIG.staticTime);
+  for (let i = 0; i < fb.length; i++)
+    if (Math.random() < 0.35 + k) fb[i] = Math.random() < 0.5 * (1 - k) ? 1 : 0;
+}
+
+// Draws one whole frame for the current mode.
+function draw() {
+  fb.fill(0);
+
+  if (state.mode === 'scare') {
+    drawScare(state.time - state.loseTime);
+  } else if (state.mode === 'lose') {
+    drawCentered('IT WAS ALWAYS THERE.', 40);
+    if (state.time - state.loseTime > 1) drawCentered('PRESS ANY KEY', 54);
+  } else {
+    drawWorld();
+    if (state.mode === 'title') {
+      drawCentered('LIGHTS OUT', 6, 2);
+      fb.fill(0, 81 * W, 91 * W);  // black band behind the controls text
+      drawCentered('WASD MOVE  ARROWS LOOK', 84);
+    }
+  }
+
+  if (state.invertFrames > 0) {
+    for (let i = 0; i < fb.length; i++) fb[i] ^= 1;
+    state.invertFrames--;
+  }
+
+  present();
+}
+
+// ---------- Loop ----------
+let last = performance.now();
+function loop(now) {
+  requestAnimationFrame(loop);  // first, so one bad frame can't stop the game
+  const dt = Math.min((now - last) / 1000, 0.05);  // capped so a stalled tab doesn't teleport anyone
+  last = now;
+  update(dt);
+  draw();
+}
+
+reset();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
